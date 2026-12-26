@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 
 import config as C
 import gestion as G
-from estrategia import niveles
+from estrategia import en_sesion, niveles
 from exchange import redondear
 
 log = logging.getLogger("trader")
@@ -20,10 +20,14 @@ class Trader:
         self.lock = asyncio.Lock()
         self.ruta = os.path.join(C.DATA_DIR, f"estado_{'real' if C.REAL else 'papel'}.json")
         self.e = {"pos": {}, "enfriar": {}, "dia": "", "capital_dia": 0.0, "pausado": False,
-                  "racha": 0, "pausa_hasta": 0}
+                  "racha": 0, "pausa_hasta": 0, "ops_dia": 0}
         if os.path.exists(self.ruta):
             with open(self.ruta, encoding="utf-8") as f:
                 self.e.update(json.load(f))  # si está corrupto, mejor parar que operar a ciegas
+        previa = C.ENTRADAS[0] if len(C.ENTRADAS) == 1 else "reversion"
+        for p in self.e["pos"].values():  # posiciones que abrió la versión anterior
+            if "tp1_r" not in p:
+                p.update(C.reglas({"estrategia": previa, "rb": C.perfil(previa).tp_r}))
 
     def guardar(self):
         if not C.REAL:
@@ -48,6 +52,8 @@ class Trader:
         abiertas = self.e["pos"].values()
         if self.e["pausado"]:
             return "pausado"
+        if not en_sesion(time.time() * 1000, C.CFG):
+            return "fuera del horario de Nueva York"
         if time.time() < self.e["pausa_hasta"]:
             return "pausa por racha de pérdidas"
         if any(s == simbolo for s, _ in posiciones) or any(p["simbolo"] == simbolo for p in abiertas):
@@ -61,10 +67,12 @@ class Trader:
         equity, _ = await self.ex.capital()
         hoy = datetime.now(timezone.utc).date().isoformat()
         if self.e["dia"] != hoy:
-            self.e.update(dia=hoy, capital_dia=equity)
+            self.e.update(dia=hoy, capital_dia=equity, ops_dia=0)
             self.guardar()
         if equity <= self.e["capital_dia"] * (1 - C.MAX_PERDIDA_DIA_PCT / 100):
             return "límite de pérdida diaria"
+        if C.MAX_OPS_DIA and self.e["ops_dia"] >= C.MAX_OPS_DIA:
+            return "máximo de operaciones del día"
         return None
 
     async def abrir(self, simbolo, x):
@@ -101,7 +109,8 @@ class Trader:
             self.e["pos"][clave] = dict(
                 simbolo=simbolo, lado=lado, entrada=precio, stop=stop, stop_ini=stop, stop_id=None,
                 qty=qty, base=x["objetivo"], extremo=precio, parcial=False, toco_banda=False,
-                velas=0, vela=x["time"], pnl=0.0, pendiente=True, creada=time.time())
+                velas=0, vela=x["time"], pnl=0.0, pendiente=True, creada=time.time(), **C.reglas(x))
+            self.e["ops_dia"] += 1
             self.guardar()  # antes de enviar: si el bot muere aquí, se recupera al arrancar
             try:
                 await self.ex.abrir(simbolo, lado, qty, stop)
@@ -123,7 +132,7 @@ class Trader:
         await self._asegurar_stop(clave)
         if clave in self.e["pos"]:
             await self.avisar(
-                f"{'🟢' if p['lado'] == 'LONG' else '🔴'} ABIERTA {p['lado']} {p['simbolo']}\n"
+                f"{'🟢' if p['lado'] == 'LONG' else '🔴'} ABIERTA {p['lado']} {p['simbolo']} · {p['estrategia']}\n"
                 f"Entrada {p['entrada']:.8g} · Stop {p['stop']:.8g}\n"
                 f"Parcial en {G.precio_tp1(p):.8g} · Cantidad {p['qty']:g}")
 
@@ -287,7 +296,13 @@ class Trader:
             equity, _ = await self.ex.capital()
             lineas = [f"{'REAL' if C.REAL else 'PAPEL'} · capital {equity:.2f} USDT"
                       + (" · PAUSADO" if self.e["pausado"] else "")]
-            lineas += [f"{p['lado']} {p['simbolo']} @ {p['entrada']:.8g} · stop {p['stop']:.8g}"
+            hoy = datetime.now(timezone.utc).date().isoformat()
+            ops = self.e["ops_dia"] if self.e["dia"] == hoy else 0
+            lineas.append(f"Entradas hoy: {ops}" + (f"/{C.MAX_OPS_DIA}" if C.MAX_OPS_DIA else ""))
+            if C.CFG.sesion_ny:
+                abierto = en_sesion(time.time() * 1000, C.CFG)
+                lineas.append(f"Horario NY {C.CFG.sesion_ny}: {'abierto' if abierto else 'cerrado'}")
+            lineas += [f"{p['lado']} {p['simbolo']} ({p['estrategia']}) @ {p['entrada']:.8g} · stop {p['stop']:.8g}"
                        + (" · parcial hecha" if p["parcial"] else "") for p in self.e["pos"].values()]
             await self.avisar("\n".join(lineas))
         elif texto == "/cerrar_todo":

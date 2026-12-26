@@ -2,7 +2,8 @@
 
 Divide el histórico en 4 tramos. Una combinación debe cumplir los criterios en los 3
 primeros; el 4º no se usa para elegir y sirve de comprobación final.
-Uso: python backtest_opt.py BTC-USDT ETH-USDT SOL-USDT --velas 12000
+Optimiza por separado cada estrategia activa (ENTRADA), sin los límites de cartera.
+Uso: python backtest_opt.py BTC-USDT ETH-USDT SOL-USDT --velas 30000
 """
 import argparse
 import asyncio
@@ -21,6 +22,10 @@ REJILLA = dict(pendiente_max=[0.0, 0.02, 0.03], seguir_tendencia=[False, True], 
                rsi_long=[25.0, 30.0], min_rb=[1.0, 1.2])
 REJILLA_RETRO = dict(tp_r=[1.5, 2.0], stop_min_pct=[0.3, 0.5], velas_retroceso=[4, 8], vol_retroceso=[0.0, 1.0])
 REJILLA_TEND = dict(adx_min=[20.0, 25.0, 30.0], stop_tend_atr=[1.5, 2.0, 3.0], tp_r=[2.0, 3.0])
+REJILLA_TRAMPA = dict(trampa_velas=[24, 48, 96], tp_r=[1.5, 2.0], stop_min_pct=[0.3, 0.5], vol_min=[1.0, 1.5])
+REJILLA_IMPULSO = dict(tp_r=[1.5, 2.0, 3.0], stop_min_pct=[0.3, 0.5], tendencia_dia=[True, False])
+REJILLAS = {"reversion": REJILLA, "retroceso": REJILLA_RETRO, "tendencia": REJILLA_TEND,
+            "trampa": REJILLA_TRAMPA, "impulso": REJILLA_IMPULSO}
 TRAMOS = 4
 
 
@@ -44,9 +49,7 @@ def cumple(r, min_ops):
 
 def evaluar(datos, cambios):
     """Resultados por tramo, sumando todas las monedas en orden temporal."""
-    original, tp1 = C.CFG, C.TP1_MIN_R
-    if "tp_r" in cambios:
-        C.TP1_MIN_R = cambios["tp_r"]
+    original = C.CFG
     if "rsi_long" in cambios:
         cambios = dict(cambios, rsi_short=100 - cambios["rsi_long"])
     C.CFG = replace(original, **cambios)
@@ -62,12 +65,12 @@ def evaluar(datos, cambios):
                 tramos[t] += simular(velas[:fin], trozo, True, cache)
         return tramos
     finally:
-        C.CFG, C.TP1_MIN_R = original, tp1
+        C.CFG = original
 
 
 def informe(datos, min_ops):
     buenas, todas = [], []
-    rejilla = {"reversion": REJILLA, "retroceso": REJILLA_RETRO, "tendencia": REJILLA_TEND}[C.CFG.entrada]
+    rejilla = REJILLAS[C.CFG.entrada]
     claves = list(rejilla)
     for valores in itertools.product(*rejilla.values()):
         cambios = dict(zip(claves, valores))
@@ -102,7 +105,10 @@ async def main():
             print(f"{sim}: {len(velas)} velas")
             if len(velas) > C.VENTANA + 1000:
                 datos.append((velas, {}))
-    informe(datos, a.min_ops)
+    for nombre in C.ENTRADAS:
+        C.usar(nombre)
+        print(f"\n=== {nombre} ===")
+        informe(datos, a.min_ops)
 
 
 if __name__ == "__main__":

@@ -1,11 +1,16 @@
-"""Reversión en los extremos de la envolvente (EMA ± ATR).
+"""Entradas: reversión en la envolvente (EMA ± ATR), retroceso, tendencia, ruptura falsa e impulso.
 
-Adaptado de "Reversal Trap Probability Bands" © BigBeluga, licencia CC BY-NC-SA 4.0
+La reversión está adaptada de "Reversal Trap Probability Bands" © BigBeluga, licencia CC BY-NC-SA 4.0
 (https://creativecommons.org/licenses/by-nc-sa/4.0/). Uso no comercial.
 Cambios: portado a Python y añadidos filtros de desviación, RSI, color de vela,
 volumen y riesgo/beneficio.
 """
 from dataclasses import dataclass
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+NY = ZoneInfo("America/New_York")
+DUR = 300_000  # ms de una vela de 5 min (TF fija)
 
 
 @dataclass
@@ -38,6 +43,62 @@ class Config:
     velas_patron: int = 3
     mult_super: float = 6.0
     solo_super: bool = False
+    sesion_ny: str = ""              # ventana de entradas en hora de Nueva York ("" = 24 h)
+    sesion_finde: bool = False       # aplicar la ventana también en sábado y domingo
+    tendencia_dia: bool = False      # solo a favor del día (no afecta a reversion)
+    trampa_velas: int = 48           # trampa: rango cuyo máximo/mínimo se rompe en falso
+
+
+def ventana_ny(texto):
+    """"06:30-09:30" -> (390, 570), en minutos desde medianoche."""
+    ini, fin = (int(h) * 60 + int(m) for h, m in (x.split(":") for x in texto.split("-")))
+    if not 0 <= ini < fin <= 1440:
+        raise ValueError(texto)
+    return ini, fin
+
+
+def en_sesion(ms, cfg: Config):
+    """¿Se puede entrar en el instante ms? El horario de verano de EE. UU. se aplica solo."""
+    if not cfg.sesion_ny:
+        return True
+    t = datetime.fromtimestamp(ms / 1000, NY)
+    ini, fin = ventana_ny(cfg.sesion_ny)
+    # fuera de lunes a viernes no hay institucionales llegando
+    return (cfg.sesion_finde or t.weekday() < 5) and ini <= t.hour * 60 + t.minute < fin
+
+
+def aperturas_dia(velas):
+    """Apertura del día (00:00 UTC) que corresponde a cada vela."""
+    out, dia, apertura = [], None, None
+    for x in velas:
+        if x["time"] // 86_400_000 != dia:
+            dia, apertura = x["time"] // 86_400_000, x["open"]
+        out.append(apertura)
+    return out
+
+
+def cierres_1h(velas):
+    """Cierres de las velas de 1 h YA cerradas y, por cada vela de 5 min, el índice de la última
+    disponible a su cierre (-1 si aún no hay). No mira al futuro."""
+    horas, idx, bloque, cierre = [], [], None, None
+    for x in velas:
+        if cierre is not None and x["time"] // 3_600_000 != bloque:  # hueco en los datos
+            horas.append(cierre)
+        bloque, cierre = x["time"] // 3_600_000, x["close"]
+        if (x["time"] + DUR) % 3_600_000 == 0:
+            horas.append(cierre)
+            cierre = None
+        idx.append(len(horas) - 1)
+    return horas, idx
+
+
+def sma(v, n):
+    out, suma = [None] * len(v), 0.0
+    for i, x in enumerate(v):
+        suma += x - (v[i - n] if i >= n else 0.0)
+        if i >= n - 1:
+            out[i] = suma / n
+    return out
 
 
 def ema(v, n):
@@ -193,6 +254,90 @@ def senales_tendencia(velas, cfg: Config):
     return halladas
 
 
+def _senal(vela, lado, stop, tp_r, rsi_v, vol_x):
+    """Señal con el objetivo a tp_r veces el riesgo."""
+    c = vela["close"]
+    return dict(lado=lado, entrada=c, stop=stop, stop_filtro=stop, objetivo=c + tp_r * (c - stop), rb=tp_r,
+                desviacion=0.0, rsi=rsi_v, puntos=0, vol_x=vol_x, es_super=False, patron=False, time=vela["time"])
+
+
+def senales_trampa(velas, cfg: Config):
+    """Ruptura falsa: se barre el máximo o mínimo de las últimas N velas con volumen y el precio
+    vuelve dentro. Se entra contra los que han comprado (o vendido) la ruptura."""
+    n, m = len(velas), cfg.trampa_velas
+    if n < m + 60:
+        return []
+    o, h, l, c, v = ([x[k] for x in velas] for k in ("open", "high", "low", "close", "volume"))
+    tr = [h[0] - l[0]] + [max(h[i] - l[i], abs(h[i] - c[i - 1]), abs(l[i] - c[i - 1])) for i in range(1, n)]
+    atr, r = rma(tr, 14), rsi(c, 14)
+    halladas, ultima = [], -10**9
+    for i in range(m + 59, n):
+        if i - ultima < cfg.separacion:
+            continue
+        for lado, s in (("LONG", 1), ("SHORT", -1)):
+            ext = l if s == 1 else h
+            j = min(range(i - m - 1, i - 1), key=lambda k: s * ext[k])  # nivel previo a las 2 últimas velas
+            nivel = ext[j]
+            barrida = s * min(s * ext[i - 1], s * ext[i])
+            # el nivel debe ser antiguo: si no, es la misma caída (o subida) que sigue
+            if j > i - 4 or not s * (barrida - nivel) < 0 < s * (c[i] - nivel):
+                continue
+            if not (s * (c[i - 2] - nivel) > 0 and s * (c[i] - o[i]) > 0):
+                continue
+            media = sum(v[i - 21:i - 1]) / 20
+            vol_x = max(v[i - 1], v[i]) / media if media > 0 else 0.0
+            stop = barrida - s * 0.25 * atr[i]
+            if vol_x < cfg.vol_min or not cfg.stop_min_pct <= s * (c[i] - stop) / c[i] * 100 <= cfg.stop_max_pct:
+                continue
+            ultima = i
+            halladas.append((i, _senal(velas[i], lado, stop, cfg.tp_r, r[i], vol_x)))
+            break
+    return halladas
+
+
+def senales_impulso(velas, cfg: Config):
+    """Corrección en 1 h a favor de su tendencia y pérdida de impulso en 5 min (oscilador 3/10
+    de Raschke: media de 3 menos media de 10)."""
+    n = len(velas)
+    if n < 600:
+        return []
+    o, h, l, c, v = ([x[k] for x in velas] for k in ("open", "high", "low", "close", "volume"))
+    tr = [h[0] - l[0]] + [max(h[i] - l[i], abs(h[i] - c[i - 1]), abs(l[i] - c[i - 1])) for i in range(1, n)]
+    atr, r = rma(tr, 14), rsi(c, 14)
+    osc = [a - b if b is not None else 0.0 for a, b in zip(sma(c, 3), sma(c, 10))]
+    horas, idx = cierres_1h(velas)
+    e20, e50 = ema(horas, 20), ema(horas, 50)
+    halladas, ultima = [], -10**9
+    for i in range(30, n):
+        k = idx[i]
+        if k < 55 or i - ultima < cfg.separacion:  # hace falta la EMA50 de 1 h y su pendiente en 6 h
+            continue
+        for lado, s in (("LONG", 1), ("SHORT", -1)):
+            if not (s * (e20[k] - e50[k]) > 0 and s * (e50[k] - e50[k - 6]) > 0):
+                continue  # sin tendencia en 1 h
+            ext = l if s == 1 else h
+            ahora, antes = range(i - 5, i + 1), range(i - 23, i - 5)  # 30 min y los 90 anteriores
+            nuevo = s * min(s * ext[t] for t in ahora)
+            viejo = s * min(s * ext[t] for t in antes)
+            if not s * (nuevo - e20[k]) <= 0 < s * (c[i] - e50[k]):
+                continue  # la corrección no llegó a la EMA20 de 1 h, o rompió la tendencia
+            if s * (nuevo - viejo) > 0:
+                continue  # la corrección no ha marcado un nuevo extremo
+            fuerza = min(s * osc[t] for t in antes)
+            if not (fuerza < 0 and min(s * osc[t] for t in ahora) > fuerza):
+                continue  # el empuje en contra no se ha debilitado
+            if not (s * (c[i] - o[i]) > 0 and s * (osc[i] - osc[i - 1]) > 0):
+                continue  # todavía no gira
+            stop = nuevo - s * 0.25 * atr[i]
+            if not cfg.stop_min_pct <= s * (c[i] - stop) / c[i] * 100 <= cfg.stop_max_pct:
+                continue
+            media = sum(v[i - 20:i]) / 20
+            ultima = i
+            halladas.append((i, _senal(velas[i], lado, stop, cfg.tp_r, r[i], v[i] / media if media > 0 else 0.0)))
+            break
+    return halladas
+
+
 def niveles_serie(velas, cfg: Config):
     """Como niveles(), pero para todo el histórico en una pasada (comparador)."""
     h, l, c = ([x[k] for x in velas] for k in ("high", "low", "close"))
@@ -203,13 +348,8 @@ def niveles_serie(velas, cfg: Config):
             for i in range(len(c)) if base[i] is not None and atr[i] is not None}
 
 
-def senales(velas, cfg: Config):
-    """Todas las señales como [(índice, señal)] en una sola pasada.
-    velas: velas CERRADAS [{time, open, high, low, close, volume}], antiguas primero."""
-    if cfg.entrada == "tendencia":
-        return senales_tendencia(velas, cfg)
-    if cfg.entrada == "retroceso":
-        return senales_retroceso(velas, cfg)
+def senales_reversion(velas, cfg: Config):
+    """Extremos de la envolvente."""
     n = len(velas)
     if n < max(cfg.ema_len * 3, 150):
         return []
@@ -284,6 +424,23 @@ def senales(velas, cfg: Config):
                 lado=lado, entrada=c[i], stop=stop, stop_filtro=stop_filtro, objetivo=base[i],
                 rb=premio / abs(c[i] - stop), desviacion=desv, rsi=rsi_ext, puntos=puntos,
                 vol_x=vol_x, es_super=es_super, patron=patron, time=velas[i]["time"])))
+    return halladas
+
+
+def senales(velas, cfg: Config):
+    """Señales [(índice, señal)] de cfg.entrada que además pasan el horario y la tendencia del día.
+    velas: velas CERRADAS [{time, open, high, low, close, volume}], antiguas primero."""
+    generar = {"retroceso": senales_retroceso, "tendencia": senales_tendencia,
+               "trampa": senales_trampa, "impulso": senales_impulso}.get(cfg.entrada, senales_reversion)
+    # la entrada se ejecuta al cierre de la vela de la señal
+    halladas = [(i, x) for i, x in generar(velas, cfg) if en_sesion(velas[i]["time"] + DUR, cfg)]
+    # la reversión va contra el movimiento por definición: con este filtro casi no daría señales
+    if cfg.tendencia_dia and cfg.entrada != "reversion" and halladas:
+        apertura = aperturas_dia(velas)
+        halladas = [(i, x) for i, x in halladas
+                    if (velas[i]["close"] - apertura[i]) * (1 if x["lado"] == "LONG" else -1) > 0]
+    for _, x in halladas:
+        x["estrategia"] = cfg.entrada
     return halladas
 
 

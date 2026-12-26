@@ -1,4 +1,4 @@
-"""Compara las tres entradas con y sin costes sobre los mismos datos.
+"""Compara todas las entradas, una a una, con y sin costes sobre los mismos datos.
 
 Uso: python comparar.py BTC-USDT ETH-USDT SOL-USDT ... --velas 30000
 """
@@ -12,7 +12,7 @@ import config as C
 from estrategia import niveles_serie, senales
 from exchange import BingX
 
-INICIO = 1439  # mismo punto de partida para las tres
+INICIO = 1439  # mismo punto de partida para todas
 COSTE = B.COSTE_LADO
 
 

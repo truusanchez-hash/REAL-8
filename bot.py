@@ -1,4 +1,4 @@
-"""Bot de reversión en extremos para futuros perpetuos de BingX (papel o real)."""
+"""Bot para futuros perpetuos de BingX (papel o real)."""
 import asyncio
 import logging
 import time
@@ -6,7 +6,7 @@ import time
 import aiohttp
 
 import config as C
-from estrategia import analizar
+from estrategia import analizar, en_sesion
 from exchange import MINUTOS, BingX, Papel
 from trader import Trader
 
@@ -35,6 +35,7 @@ async def escanear(ex, trader):
     dur = MINUTOS[C.TF] * 60_000
     sem = asyncio.Semaphore(10)
     errores = []
+    activas = [C.perfil(e) for e in C.ENTRADAS]
 
     async def revisar(simbolo):
         async with sem:
@@ -42,9 +43,10 @@ async def escanear(ex, trader):
                 k = await ex.velas(simbolo)
                 if not k or time.time() * 1000 - k[-1]["time"] > 2 * dur + 30_000:
                     return
-                x = analizar(k, C.CFG)
-                if x:
-                    await trader.abrir(simbolo, x)  # al momento, para no perder el precio
+                for cfg in activas:
+                    x = analizar(k, cfg)
+                    if x:
+                        await trader.abrir(simbolo, x)  # al momento, para no perder el precio
             except Exception as e:
                 errores.append(f"{simbolo}: {e}")
 
@@ -59,7 +61,10 @@ async def bucle_velas(ex, trader):
     while True:
         try:
             await trader.al_cierre()
-            await escanear(ex, trader)
+            if en_sesion(time.time() * 1000, C.CFG):
+                await escanear(ex, trader)
+            else:
+                log.info("Fuera del horario de entradas: solo gestiono posiciones")
         except Exception:
             log.exception("Fallo en el ciclo")
         dur = MINUTOS[C.TF] * 60
@@ -107,8 +112,13 @@ async def main():
         await ex.simbolos()  # carga precisiones antes de recuperar posiciones
         trader = Trader(ex, avisar)
         await trader.iniciar()
+        horario = "24 h"
+        if C.CFG.sesion_ny:
+            horario = f"{C.CFG.sesion_ny} Nueva York" + ("" if C.CFG.sesion_finde else " (lun-vie)")
         await avisar(f"🤖 Bot activo · {'DINERO REAL' if C.REAL else 'simulación'} · {C.TF} · "
-                     f"riesgo {C.RIESGO_PCT}% · x{C.APALANCAMIENTO}\n/estado /pausa /reanudar /cerrar_todo")
+                     f"riesgo {C.RIESGO_PCT}% · x{C.APALANCAMIENTO}\n"
+                     f"{' + '.join(C.ENTRADAS)} · entradas {horario} · máx. al día: {C.MAX_OPS_DIA or 'sin tope'}\n"
+                     "/estado /pausa /reanudar /cerrar_todo")
         await asyncio.gather(bucle_velas(ex, trader), bucle_vigilancia(trader), bucle_comandos(s, trader))
 
 

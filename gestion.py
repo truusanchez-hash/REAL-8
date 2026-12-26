@@ -17,9 +17,9 @@ def cantidad(equity, disponible, precio, stop):
 
 
 def precio_tp1(pos):
-    """Línea base, pero nunca por debajo de TP1_MIN_R veces el riesgo."""
+    """Línea base (u objetivo), pero nunca por debajo de tp1_r veces el riesgo."""
     s = signo(pos["lado"])
-    minimo = pos["entrada"] + s * C.TP1_MIN_R * abs(pos["entrada"] - pos["stop_ini"])
+    minimo = pos["entrada"] + s * pos["tp1_r"] * abs(pos["entrada"] - pos["stop_ini"])
     return s * max(s * pos["base"], s * minimo)
 
 
@@ -40,10 +40,10 @@ def al_cierre_de_vela(pos, vela, niv):
         if s * (vela["close"] - precio_tp1(pos)) >= 0:
             return pos["stop"], "parcial"
         riesgo = abs(pos["entrada"] - pos["stop_ini"])
-        if (C.SIN_AVANCE_VELAS and pos["velas"] > C.SIN_AVANCE_VELAS
+        if (pos["sin_avance"] and pos["velas"] > pos["sin_avance"]
                 and s * (vela["close"] - pos["entrada"]) < C.SIN_AVANCE_R * riesgo):
             return pos["stop"], "sin avance"
-        if C.MAX_VELAS_SIN_TP and pos["velas"] >= C.MAX_VELAS_SIN_TP:
+        if pos["max_velas"] and pos["velas"] >= pos["max_velas"]:
             return pos["stop"], "tiempo sin llegar a la base"
         return pos["stop"], None
 

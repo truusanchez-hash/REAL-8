@@ -2,7 +2,7 @@
 import os
 from dataclasses import replace
 
-from estrategia import Config
+from estrategia import Config, ventana_ny
 
 
 def _cargar_env():
@@ -25,6 +25,18 @@ def env(nombre, defecto, tipo=float):
     if tipo is bool:
         return valor.lower() in ("true", "1", "si", "sí")
     return tipo(valor)
+
+
+def _sesion():
+    """Ventana de entradas en hora de Nueva York ("" = sin filtro horario)."""
+    v = env("SESION_NY", "06:30-09:30", str).lower()
+    if v in ("no", "off", "0", "false"):
+        return ""
+    try:
+        ventana_ny(v)
+    except ValueError:
+        raise SystemExit(f"SESION_NY no válida: {v}. Usa el formato 06:30-09:30, o 'no'")
+    return v
 
 
 TOKEN = env("TELEGRAM_BOT_TOKEN", "", str)
@@ -54,16 +66,13 @@ PAPEL_CAPITAL = env("PAPEL_CAPITAL", 1000.0)
 
 # Salida
 PARCIAL_PCT = env("PARCIAL_PCT", 50.0)       # % que se cierra en la línea base
-TP1_MIN_R = env("TP1_MIN_R", 1.0)            # la parcial nunca antes de N veces el riesgo
 TRAIL_ATR = env("TRAIL_ATR", 3.0)            # trailing del resto
 TRAIL_ATR_EXTREMO = env("TRAIL_ATR_EXTREMO", 1.5)  # tras tocar la banda contraria
-MAX_VELAS_SIN_TP = env("MAX_VELAS_SIN_TP", 48, int)
-SIN_AVANCE_VELAS = env("SIN_AVANCE_VELAS", 12, int)   # 0 = desactivado
 SIN_AVANCE_R = env("SIN_AVANCE_R", 0.5)
 
+MAX_OPS_DIA = env("MAX_OPERACIONES_DIA", 3, int)  # entradas al día entre todas las monedas (0 = sin tope)
+
 CFG = Config(
-    entrada=env("ENTRADA", "reversion", str).lower(),
-    tp_r=env("TP_R", 1.5),
     stop_min_pct=env("STOP_MIN_PCT", 0.3),
     stop_max_pct=env("STOP_MAX_PCT", 3.0),
     velas_retroceso=env("VELAS_RETROCESO", 6, int),
@@ -89,6 +98,10 @@ CFG = Config(
     velas_patron=env("VELAS_PATRON", 3, int),
     mult_super=env("MULTIPLICADOR_SUPER", 6.0),
     solo_super=env("SOLO_SUPER", False, bool),
+    sesion_ny=_sesion(),
+    sesion_finde=env("SESION_FIN_DE_SEMANA", False, bool),
+    tendencia_dia=env("TENDENCIA_DIA", True, bool),
+    trampa_velas=env("TRAMPA_VELAS", 48, int),
 )
 
 # Cortes de seguridad
@@ -97,20 +110,36 @@ PAUSA_RACHA_MIN = env("PAUSA_RACHA_MIN", 240.0)
 FUNDING_MAX = env("FUNDING_MAX_PCT", 0.05)        # no abrir si el funding en contra lo supera (0 = no)
 
 # Cada entrada tiene su salida: (velas de cálculo, parcial en R, sin avance, máx. velas sin parcial)
-PERFILES = {"reversion": (500, 1.0, 12, 48), "retroceso": (1440, None, 12, 48), "tendencia": (1440, None, 0, 96)}
+PERFILES = {"reversion": (500, 1.0, 12, 48), "retroceso": (1440, None, 12, 48), "tendencia": (1440, None, 0, 96),
+            "trampa": (500, None, 12, 48), "impulso": (1440, None, 12, 48)}
+# Varias a la vez, separadas por comas: ningún método rinde en todas las épocas
+ENTRADAS = [e.strip() for e in env("ENTRADA", "trampa,impulso", str).lower().split(",") if e.strip()]
+
+
+def perfil(entrada):
+    """Configuración de una estrategia."""
+    if entrada not in PERFILES:
+        raise SystemExit(f"ENTRADA no válida: {entrada}. Opciones: {', '.join(PERFILES)}")
+    return replace(CFG, entrada=entrada, tp_r=env("TP_R", 2.0 if entrada in ("tendencia", "impulso") else 1.5))
+
+
+def reglas(x):
+    """Reglas de salida de una señal. Se guardan con cada posición (las variables de entorno mandan)."""
+    _, parcial, sin_avance, max_velas = PERFILES[x["estrategia"]]
+    return dict(estrategia=x["estrategia"],
+                tp1_r=env("TP1_MIN_R", parcial) if parcial else x["rb"],  # la parcial, nunca antes de N riesgos
+                sin_avance=env("SIN_AVANCE_VELAS", sin_avance, int),
+                max_velas=env("MAX_VELAS_SIN_TP", max_velas, int))
 
 
 def usar(entrada):
-    """Activa una estrategia y sus reglas de salida (las variables de entorno mandan)."""
-    global CFG, VENTANA, TP1_MIN_R, SIN_AVANCE_VELAS, MAX_VELAS_SIN_TP, RETRO
-    if entrada not in PERFILES:
-        raise SystemExit(f"ENTRADA no válida: {entrada}. Opciones: {', '.join(PERFILES)}")
-    CFG = replace(CFG, entrada=entrada, tp_r=env("TP_R", 2.0 if entrada == "tendencia" else 1.5))
-    VENTANA, parcial, sin_avance, max_velas = PERFILES[entrada]
-    TP1_MIN_R = env("TP1_MIN_R", parcial or CFG.tp_r) if entrada == "reversion" else CFG.tp_r
-    SIN_AVANCE_VELAS = env("SIN_AVANCE_VELAS", sin_avance, int)
-    MAX_VELAS_SIN_TP = env("MAX_VELAS_SIN_TP", max_velas, int)
-    RETRO = entrada == "retroceso"
+    """Deja una sola estrategia como activa (comparador y optimizador)."""
+    global CFG, VENTANA
+    CFG = perfil(entrada)
+    VENTANA = PERFILES[entrada][0]
 
 
-usar(CFG.entrada)
+for _e in ENTRADAS:
+    perfil(_e)  # valida los nombres al arrancar
+usar(ENTRADAS[0])
+VENTANA = max(PERFILES[e][0] for e in ENTRADAS)
